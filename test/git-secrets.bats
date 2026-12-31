@@ -361,3 +361,72 @@ load test_helper
   repo_run git-secrets --list --untracked
   [ $status -eq 1 ]
 }
+
+@test "Provider secrets are never passed as child process arguments" {
+  # Wrap the commands that receive patterns so every argv is logged.
+  local shim_dir="${BATS_TMPDIR}/argv-shims" argv_log="${BATS_TMPDIR}/argv.log"
+  local scan_tmp="${BATS_TMPDIR}/scan-tmp"
+  rm -rf "${shim_dir}" "${argv_log}" "${scan_tmp}"
+  mkdir -p "${shim_dir}" "${scan_tmp}"
+  for cmd in git grep awk; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexec "%s" "$@"\n' \
+      "${argv_log}" "$(command -v ${cmd})" > "${shim_dir}/${cmd}"
+    chmod +x "${shim_dir}/${cmd}"
+  done
+
+  echo 'aws_access_key_id = AKIASYNTHETICKEY0001' > $BATS_TMPDIR/test.ini
+  echo 'aws_secret_access_key = SyntheticSecretValue0001' >> $BATS_TMPDIR/test.ini
+  cd $TEST_REPO
+  git secrets --add-provider -- git secrets --aws-provider $BATS_TMPDIR/test.ini
+  echo 'SyntheticSecretValue0001' > $TEST_REPO/bad_file
+  git add bad_file
+  git commit -m "Testing history"
+  cd -
+
+  export PATH="${shim_dir}:${PATH}" TMPDIR="${scan_tmp}"
+  repo_run git-secrets --scan $TEST_REPO/bad_file   # regular grep
+  [ $status -eq 1 ]
+  repo_run git-secrets --scan                       # git grep
+  [ $status -eq 1 ]
+  repo_run git-secrets --scan --cached              # git grep with options
+  [ $status -eq 1 ]
+  repo_run git-secrets --scan-history               # git log + git grep
+  [ $status -eq 1 ]
+  # Stop logging before running assertions that themselves mention the secrets.
+  export PATH="${PATH#${shim_dir}:}"
+  echo "$output" | grep -F 'SyntheticSecretValue0001'
+
+  [ -s "${argv_log}" ]
+  run grep -F -e 'AKIASYNTHETICKEY0001' -e 'SyntheticSecretValue0001' "${argv_log}"
+  [ $status -eq 1 ]
+  # Temporary pattern files must be cleaned up.
+  [ -z "$(ls -A "${scan_tmp}")" ]
+}
+
+@test "Scan history only scans revisions that change a matching line" {
+  cd $TEST_REPO
+  echo '@todo' > $TEST_REPO/history.txt
+  git add -A
+  git commit -m "Add secret"
+  echo 'unrelated' > $TEST_REPO/other.txt
+  git add -A
+  git commit -m "Unrelated change"
+  cd -
+  repo_run git-secrets --scan-history
+  [ $status -eq 1 ]
+  # Only the commit that introduced the match is reported, not its descendant.
+  [ "$(echo "$output" | grep -c 'history.txt')" -eq 1 ]
+}
+
+@test "Fails closed when the pattern file cannot be written" {
+  # Simulate a write failure (e.g. ENOSPC) in the grep that fills the file.
+  local shim_dir="${BATS_TMPDIR}/failing-grep"
+  rm -rf "${shim_dir}" && mkdir -p "${shim_dir}"
+  printf '#!/bin/sh\n[ "$1" = "-v" ] && [ "$2" = "^$" ] && exit 2\nexec "%s" "$@"\n' \
+    "$(command -v grep)" > "${shim_dir}/grep"
+  chmod +x "${shim_dir}/grep"
+  echo '@todo' > $TEST_REPO/data.txt
+  PATH="${shim_dir}:${PATH}" repo_run git-secrets --scan $TEST_REPO/data.txt
+  [ $status -ne 0 ]
+  echo "$output" | grep -q 'Unable to write temporary pattern file'
+}
