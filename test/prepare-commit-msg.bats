@@ -31,3 +31,20 @@ load test_helper
   run git merge --no-ff feature
   [ $status -eq 0 ]
 }
+
+@test "Merge scans clean up temporary pattern files" {
+  local scan_tmp="${BATS_TMPDIR}/merge-scan-tmp"
+  rm -rf "${scan_tmp}" && mkdir -p "${scan_tmp}"
+  setup_good_repo
+  repo_run git-secrets --install $TEST_REPO
+  cd $TEST_REPO
+  git commit -m 'OK'
+  git checkout -b feature
+  echo '@todo' > data.txt
+  git add -A
+  git commit -m 'Bad commit' --no-verify
+  git checkout master
+  TMPDIR="${scan_tmp}" run git merge --no-ff feature
+  [ $status -eq 1 ]
+  [ -z "$(ls -A "${scan_tmp}")" ]
+}
